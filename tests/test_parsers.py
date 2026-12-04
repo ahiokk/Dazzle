@@ -1,4 +1,8 @@
 """Тесты вспомогательных функций парсера накладных."""
+import csv
+
+import pytest
+
 from tirika_importer.parsers import _find_col, _find_cols, _looks_like_html
 
 
@@ -37,20 +41,17 @@ def test_looks_like_html(tmp_path):
     assert not _looks_like_html(p2)
 
 
-def _write_ozon_csv(path, price_header):
+def _write_ozon_csv(path, columns):
     """Мини-выгрузка отправлений Ozon с одной товарной строкой."""
-    headers = [
-        "Номер заказа", "Номер отправления", "Статус", "Сумма отправления",
-        "Название товара", "SKU", "Артикул", price_header,
-        "Оплачено покупателем", "Количество",
-    ]
-    values = [
-        "75756470-0645", "75756470-0645-1", "Ожидает сборки", "1058.00",
-        "Комплект тормозных колодок", "842425235", "BR14961", "1058.00",
-        "531.43", "1",
-    ]
-    text = ";".join('"%s"' % h for h in headers) + "\n" + ";".join('"%s"' % v for v in values) + "\n"
-    path.write_text(text, encoding="utf-8-sig")
+    row = {
+        "Номер заказа": "TEST-1", "Номер отправления": "TEST-1-1", "Статус": "Ожидает сборки",
+        "Название товара": "Комплект колодок", "SKU": "123", "Артикул": "BR14961",
+        "Оплачено покупателем": "531.43", "Количество": "1", **columns,
+    }
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=row, delimiter=";")
+        writer.writeheader()
+        writer.writerow(row)
     return path
 
 
@@ -59,25 +60,71 @@ def test_ozon_accepts_both_price_column_names(tmp_path):
     from tirika_importer.ozon import parse_ozon_csv
 
     for header in ("Ваша цена", "Предельная цена"):
-        parsed = parse_ozon_csv(_write_ozon_csv(tmp_path / "postings.csv", header))
+        path = _write_ozon_csv(tmp_path / "postings.csv", {
+            header: "1058.00", "Количество": "2", "Сумма отправления": "2116.00",
+        })
+        parsed = parse_ozon_csv(path)
         assert len(parsed.lines) == 1, header
         line = parsed.lines[0]
         assert line.article == "BR14961"
         assert line.source_unit_price == 1058.0
+        assert line.source_total == 2116.0
         assert line.paid_unit_price == 531.43
         assert line.action == "import"
 
 
-def test_ozon_without_any_price_column_reports_both_names(tmp_path):
+@pytest.mark.parametrize("header", ["Сумма для расчета тарифа", "Сумма для расчёта тарифа"])
+def test_ozon_tariff_amount_is_total_for_all_kits_in_one_row(tmp_path, header):
+    from tirika_importer.ozon import parse_ozon_csv, recalculate_ozon_prices
+
+    path = _write_ozon_csv(tmp_path / "postings.csv", {
+        header: "1 058,10", "Количество": "3", "Артикул": "PARTA+PARTB",
+        "Оплачено покупателем": "200.00",
+    })
+    parsed = parse_ozon_csv(path)
+    recalculate_ozon_prices(parsed.lines)
+
+    assert len(parsed.lines) == 2
+    for line in parsed.lines:
+        assert line.quantity == 3
+        assert line.source_unit_price == pytest.approx(352.70)
+        assert line.source_total == 1058.10
+        assert line.paid_total == 600
+        assert line.action == "import"
+    assert sum(line.sale_total for line in parsed.lines) == pytest.approx(1058.10)
+
+
+@pytest.mark.parametrize("tariff, expected", [("300.00", 300.0), ("", 400.0)])
+def test_ozon_mixed_headers_use_row_amount_when_filled(tmp_path, tariff, expected):
+    from tirika_importer.ozon import parse_ozon_csv
+
+    path = _write_ozon_csv(tmp_path / "postings.csv", {
+        "Предельная цена": "200.00", "Количество": "2",
+        "Сумма отправления": "400.00", "Сумма для расчета тарифа": tariff,
+    })
+    line, = parse_ozon_csv(path).lines
+    assert line.source_total == expected
+    assert line.source_unit_price == expected / 2
+
+
+@pytest.mark.parametrize("amount, quantity", [("", "2"), ("0", "2"), ("123.45", "0")])
+def test_ozon_skips_tariff_row_without_amount_or_quantity(tmp_path, amount, quantity):
+    from tirika_importer.ozon import parse_ozon_csv
+
+    path = _write_ozon_csv(tmp_path / "postings.csv", {
+        "Сумма для расчета тарифа": amount, "Количество": quantity,
+    })
+    line, = parse_ozon_csv(path).lines
+    assert line.action == "skip"
+    assert line.source_unit_price == 0
+
+
+def test_ozon_without_any_price_column_lists_supported_headers(tmp_path):
     from tirika_importer.ozon import OzonParseError, parse_ozon_csv
 
-    path = _write_ozon_csv(tmp_path / "postings.csv", "Какая-то чужая колонка")
-    try:
+    path = _write_ozon_csv(tmp_path / "postings.csv", {})
+    with pytest.raises(OzonParseError, match="Ваша цена / Предельная цена / Сумма для расчета тарифа"):
         parse_ozon_csv(path)
-    except OzonParseError as exc:
-        assert "Ваша цена / Предельная цена" in str(exc)
-    else:
-        raise AssertionError("ожидали OzonParseError")
 
 
 def _write_mikado_html(path, headers, row):

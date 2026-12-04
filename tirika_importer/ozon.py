@@ -25,6 +25,7 @@ OZON_REQUIRED_COLUMNS = {
 # цена после скидок продавца, умноженная на количество даёт «Сумма
 # отправления»). Принимаем оба названия, чтобы старые файлы тоже грузились.
 OZON_PRICE_COLUMN_ALIASES = ("Ваша цена", "Предельная цена")
+OZON_TARIFF_TOTAL_COLUMN = "Сумма для расчета тарифа"
 
 
 class OzonParseError(RuntimeError):
@@ -42,8 +43,9 @@ def parse_ozon_csv(path: Path) -> ParsedOzonCsv:
 
     headers = set(rows[0].keys())
     missing = sorted(OZON_REQUIRED_COLUMNS - headers)
-    if not headers.intersection(OZON_PRICE_COLUMN_ALIASES):
-        missing.append(" / ".join(OZON_PRICE_COLUMN_ALIASES))
+    has_unit_price = bool(headers.intersection(OZON_PRICE_COLUMN_ALIASES))
+    if not has_unit_price and OZON_TARIFF_TOTAL_COLUMN not in headers:
+        missing.append(" / ".join((*OZON_PRICE_COLUMN_ALIASES, OZON_TARIFF_TOTAL_COLUMN)))
     if missing:
         raise OzonParseError("CSV Ozon не похож на файл отправлений. Нет колонок: " + ", ".join(missing))
 
@@ -59,10 +61,17 @@ def parse_ozon_csv(path: Path) -> ParsedOzonCsv:
         name = _cell(row, "Название товара")
         sku = _cell(row, "SKU")
         source_quantity = _parse_float(_cell(row, "Количество"), default=0.0)
-        source_unit_price = _parse_float(_cell_any(row, OZON_PRICE_COLUMN_ALIASES), default=0.0)
+        tariff_amount = _cell(row, OZON_TARIFF_TOTAL_COLUMN)
+        use_tariff_total = bool(tariff_amount) or not has_unit_price
+        if use_tariff_total:
+            # В декабрьском отчёте это сумма за все единицы в строке, включая комплекты.
+            source_total = _parse_float(tariff_amount)
+            source_unit_price = source_total / source_quantity if source_quantity > 0 else 0.0
+        else:
+            source_unit_price = _parse_float(_cell_any(row, OZON_PRICE_COLUMN_ALIASES))
+            shipment_total = _parse_float(_cell(row, "Сумма отправления"))
+            source_total = shipment_total if shipment_total > 0 else source_unit_price * source_quantity
         paid_unit_price = _parse_float(_cell(row, "Оплачено покупателем"), default=0.0)
-        shipment_total = _parse_float(_cell(row, "Сумма отправления"), default=0.0)
-        source_total = shipment_total if shipment_total > 0 else source_unit_price * source_quantity
         paid_total = paid_unit_price * source_quantity
 
         if order_number:
@@ -91,6 +100,9 @@ def parse_ozon_csv(path: Path) -> ParsedOzonCsv:
             elif quantity <= 0:
                 action = "skip"
                 warning = "Количество <= 0"
+            elif use_tariff_total and source_total <= 0:
+                action = "skip"
+                warning = "Проверьте сумму для расчёта тарифа."
 
             lines.append(
                 OzonComponentLine(
@@ -198,7 +210,7 @@ def _clean_header(value: str | None) -> str:
     text = str(value or "").strip().lstrip("\ufeff").strip()
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1].strip()
-    return text
+    return text.replace("ё", "е")
 
 
 def _cell(row: dict[str, str], key: str) -> str:
